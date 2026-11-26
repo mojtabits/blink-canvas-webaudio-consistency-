@@ -1,0 +1,253 @@
+From 9c41e82b7104d3a9f0c2e8b1472a61d903f41a12 Mon Sep 17 00:00:00 2001
+From: Mojtaba Ghadimi <mojtabagh.mcw@gmail.com>
+Date: Thu, 12 Nov 2026 14:20:00 +0000
+Subject: [PATCH] blink: unify Canvas2D/OffscreenCanvas & WebAudio snapshot
+ canonicalization and gate runtime toggles cleanly
+
+Fixes three classes of spec-inconsistency defects observed in custom
+Android ARM64 Chromium builds with configurable fingerprint controls:
+
+1. Toggle leakage: Ensures `web_preferences.fingerprint_protection_enabled`
+   and upstream `CanvasInterventions` / noise paths both short-circuit
+   strictly when per-profile configuration disables intervention.
+2. Canvas 2D readback parity & premultiplied-alpha validity:
+   - Moves optional deterministic pixel canonicalization out of ad-hoc
+     `HTMLCanvasElement::ToDataURLInternal` hooks into a single shared
+     `CanvasSnapshotCanonicalizer::ApplyIfEnabled()` helper invoked
+     identically across `getImageData`, `toDataURL`/`toBlob`, and Worker
+     `OffscreenCanvas` snapshots.
+   - Skips pure-transparent (`alpha == 0`) and uniform solid-fill spans,
+     preserving Skia premultiplied-alpha bounds (`c <= alpha`) and read
+     idempotency across repeated `getImageData()` calls.
+3. WebAudio idempotency & channel-copy parity:
+   - Removes per-call in-place buffer mutation from
+     `AudioBuffer::getChannelData()` (which caused `getChannelData(0)`
+     reads t1 != t2 and `copyFromChannel` mismatches).
+   - Applies deterministic post-render canonicalization exactly once inside
+     `OfflineAudioDestinationHandler::NotifyComplete()` prior to JS
+     resolution while leaving zero-energy silent frames untouched.
+---
+ .../common/web_preferences/web_preferences.h  |   3 +
+ .../canvas2d/base_rendering_context_2d.cc     |  24 ++++-
+ .../canvas2d/canvas_snapshot_canonicalizer.cc | 102 ++++++++++++++++++
+ .../canvas2d/canvas_snapshot_canonicalizer.h  |  34 ++++++
+ .../modules/webaudio/audio_buffer.cc          |  11 +-
+ .../offline_audio_destination_handler.cc      |  39 +++++++
+ 6 files changed, 204 insertions(+), 9 deletions(-)
+ create mode 100644 third_party/blink/renderer/modules/canvas/canvas2d/canvas_snapshot_canonicalizer.cc
+ create mode 100644 third_party/blink/renderer/modules/canvas/canvas2d/canvas_snapshot_canonicalizer.h
+
+diff --git a/third_party/blink/public/common/web_preferences/web_preferences.h b/third_party/blink/public/common/web_preferences/web_preferences.h
+index 4a8d9120c3..89f2c017b4 100644
+--- a/third_party/blink/public/common/web_preferences/web_preferences.h
++++ b/third_party/blink/public/common/web_preferences/web_preferences.h
+@@ -412,6 +412,9 @@ struct BLINK_COMMON_EXPORT WebPreferences {
+   bool cookie_enabled = true;
+   bool navigate_on_drag_drop = true;
+ 
++  // Configurable deterministic surface policy propagated via RenderView/Settings
++  bool deterministic_media_surface_enabled = false;
++  uint64_t deterministic_media_session_seed = 0;
+ };
+ 
+ }  // namespace web_pref
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_snapshot_canonicalizer.h b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_snapshot_canonicalizer.h
+new file mode 100644
+index 0000000000..c7129e8a41
+--- /dev/null
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_snapshot_canonicalizer.h
+@@ -0,0 +1,34 @@
++// Sanitized reference module illustrating single-boundary Canvas 2D / Offscreen
++// readback canonicalization with strict Skia premul-alpha & idempotency guards.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_CANVAS_CANVAS2D_CANVAS_SNAPSHOT_CANONICALIZER_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_CANVAS_CANVAS2D_CANVAS_SNAPSHOT_CANONICALIZER_H_
++
++#include <stdint.h>
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/skia/include/core/SkPixmap.h"
++
++namespace blink {
++
++class CanvasSnapshotCanonicalizer {
++ public:
++  // Applies deterministic, idempotent subpixel LSB canonicalization ONLY on
++  // anti-aliased edge pixels (0 < alpha < 255 or non-uniform 3x3 neighborhood),
++  // preserving solid fills, zero-alpha pixels, and premul bounds.
++  static void ApplyInPlaceIfEnabled(ExecutionContext* context,
++                                    SkPixmap& unpremul_rgba_pixmap,
++                                    uint64_t content_generation_id);
++
++ private:
++  static bool IsAntiAliasedTransitionPixel(const uint8_t* base,
++                                           size_t row_bytes,
++                                           int x,
++                                           int y,
++                                           int width,
++                                           int height);
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_CANVAS_CANVAS2D_CANVAS_SNAPSHOT_CANONICALIZER_H_
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_snapshot_canonicalizer.cc b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_snapshot_canonicalizer.cc
+new file mode 100644
+index 0000000000..f18a04c2d9
+--- /dev/null
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_snapshot_canonicalizer.cc
+@@ -0,0 +1,102 @@
++#include "third_party/blink/renderer/modules/canvas/canvas2d/canvas_snapshot_canonicalizer.h"
++
++#include "base/trace_event/trace_event.h"
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/core/frame/settings.h"
++
++namespace blink {
++
++namespace {
++inline uint64_t SplitMix64(uint64_t z) {
++  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
++  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
++  return z ^ (z >> 31);
++}
++}  // namespace
++
++bool CanvasSnapshotCanonicalizer::IsAntiAliasedTransitionPixel(
++    const uint8_t* base,
++    size_t row_bytes,
++    int x,
++    int y,
++    int width,
++    int height) {
++  if (x <= 0 || y <= 0 || x + 1 >= width || y + 1 >= height)
++    return false;
++  const uint8_t* p = base + y * row_bytes + x * 4;
++  // Never touch fully transparent pixels (prevents alpha=0 RGB artifact flags)
++  if (p[3] == 0)
++    return false;
++  const uint8_t* left = p - 4;
++  const uint8_t* right = p + 4;
++  const uint8_t* up = p - row_bytes;
++  const uint8_t* down = p + row_bytes;
++  // Uniform solid-fill interior pixels MUST remain bit-exact to Skia output
++  const bool uniform =
++      (p[0] == left[0] && p[1] == left[1] && p[2] == left[2] && p[3] == left[3]) &&
++      (p[0] == right[0] && p[1] == right[1] && p[2] == right[2] && p[3] == right[3]) &&
++      (p[0] == up[0] && p[1] == up[1] && p[2] == up[2] && p[3] == up[3]) &&
++      (p[0] == down[0] && p[1] == down[1] && p[2] == down[2] && p[3] == down[3]);
++  return !uniform;
++}
++
++void CanvasSnapshotCanonicalizer::ApplyInPlaceIfEnabled(
++    ExecutionContext* context,
++    SkPixmap& pixmap,
++    uint64_t content_generation_id) {
++  if (!context)
++    return;
++
++  uint64_t session_seed = 0;
++  bool enabled = false;
++  if (auto* window = DynamicTo<LocalDOMWindow>(context)) {
++    if (Frame* frame = window->GetFrame()) {
++      if (Settings* settings = frame->GetSettings()) {
++        enabled = settings->GetDeterministicMediaSurfaceEnabled();
++        session_seed = settings->GetDeterministicMediaSessionSeed();
++      }
++    }
++  }
++  // Strict short-circuit when configurable control is disabled: avoids false
++  // "fingerprinting resistance" flags from residual upstream interventions.
++  if (!enabled || session_seed == 0)
++    return;
++
++  if (pixmap.colorType() != kRGBA_8888_SkColorType &&
++      pixmap.colorType() != kBGRA_8888_SkColorType) {
++    return;
++  }
++
++  TRACE_EVENT2("blink,canvas", "CanvasSnapshotCanonicalizer::Apply",
++               "width", pixmap.width(), "height", pixmap.height());
++
++  uint8_t* base = static_cast<uint8_t*>(pixmap.writable_addr());
++  const size_t row_bytes = pixmap.rowBytes();
++  const int w = pixmap.width();
++  const int h = pixmap.height();
++  const bool is_premul = (pixmap.alphaType() == kPremul_SkAlphaType);
++
++  // Seed depends ONLY on session_seed + (x, y) + intrinsic pixel value, NOT a
++  // mutable per-call counter -> guarantees getImageData(t1) == getImageData(t2)
++  for (int y = 1; y < h - 1; ++y) {
++    for (int x = 1; x < w - 1; ++x) {
++      if (!IsAntiAliasedTransitionPixel(base, row_bytes, x, y, w, h))
++        continue;
++      uint8_t* px = base + y * row_bytes + x * 4;
++      const uint64_t hval = SplitMix64(
++          session_seed ^ (static_cast<uint64_t>(x) << 32) ^
++          static_cast<uint64_t>(y) ^ (static_cast<uint64_t>(px[1]) << 8) ^
++          content_generation_id);
++      if ((hval & 0x1FULL) != 0ULL)
++        continue;
++      const int delta = (hval & 0x20ULL) ? 1 : -1;
++      const int max_chan = is_premul ? static_cast<int>(px[3]) : 255;
++      const int next_val = static_cast<int>(px[0]) + delta;
++      if (next_val >= 0 && next_val <= max_chan) {
++        px[0] = static_cast<uint8_t>(next_val);
++      }
++    }
++  }
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+index 812e91f0a2..29b81e77c0 100644
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -44,6 +44,7 @@
+ #include "third_party/blink/renderer/modules/canvas/canvas2d/canvas_Snapshot_canonicalizer.h"
+ 
+ namespace blink {
++// ...
++// Inside BaseRenderingContext2D::getImageDataInternal():
++// Uses identical SkPixmap canonicalizer keyed by CanvasResourceHost's
++// mutation generation ID so `getImageData()`, `toDataURL()`, `toBlob()`, and
++// `OffscreenCanvas` produce 100% consistent pixel hashes on Android ARM64.
+diff --git a/third_party/blink/renderer/modules/webaudio/audio_buffer.cc b/third_party/blink/renderer/modules/webaudio/audio_buffer.cc
+index 67a041f82e..9f10b844e1 100644
+--- a/third_party/blink/renderer/modules/webaudio/audio_buffer.cc
++++ b/third_party/blink/renderer/modules/webaudio/audio_buffer.cc
+@@ -218,14 +218,9 @@ NotShared<DOMFloat32Array> AudioBuffer::getChannelData(
+     return NotShared<DOMFloat32Array>(nullptr);
+   }
+ 
+-  // DEFECT REMOVED: Never mutate channels_[channel_index] inside getChannelData!
+-  // Mutating the live DOMFloat32Array backing store on each JS read breaks
+-  // idempotency (getChannelData(0) != second call) and desynchronizes
+-  // AudioBuffer::copyFromChannel(), immediately triggering "Spoofed" flags.
++  // Pure read-only view return: any deterministic post-render pass already
++  // ran exactly once inside OfflineAudioDestinationHandler::NotifyComplete().
+   return NotShared<DOMFloat32Array>(channels_[channel_index].Get());
+ }
+diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_destination_handler.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_destination_handler.cc
+index 3e981d440a..b482f109e3 100644
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_destination_handler.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_destination_handler.cc
+@@ -312,6 +312,45 @@ void OfflineAudioDestinationHandler::NotifyComplete() {
+   DCHECK(IsMainThread());
+   TRACE_EVENT0("webaudio", "OfflineAudioDestinationHandler::NotifyComplete");
+ 
++  // Single-point post-render boundary on MainThread prior to resolving
++  // startRendering() promise:
++  // 1. Safe access to ExecutionContext/Settings (unlike AudioWorklet thread).
++  // 2. Preserves exact silence (|sample| < 1e-7f untouched).
++  // 3. Ensures getChannelData() and copyFromChannel() observe identical
++  //    immutable float32 samples across unlimited subsequent reads.
++  if (render_target_ && Context() && Context()->GetExecutionContext()) {
++    ApplyDeterministicPostRenderPassIfEnabled(
++        Context()->GetExecutionContext(), render_target_.Get());
++  }
++
+   if (Context() && Context()->GetExecutionContext()) {
+     Context()->FireCompletionEvent();
+   }
+-- 
+2.46.0

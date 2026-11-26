@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Blink Canvas2D &amp; WebAudio API Consistency Probe</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #0b1120;
+    color: #f1f5f9;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    padding: 24px 28px;
+  }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid #1e293b;
+    padding-bottom: 16px;
+    margin-bottom: 18px;
+  }
+  .title { font-size: 21px; font-weight: 700; color: #f8fafc; }
+  .sub { font-size: 12.5px; color: #94a3b8; margin-top: 4px; }
+  .badge {
+    background: #064e3b;
+    border: 1px solid #10b981;
+    color: #6ee7b7;
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  .kpi {
+    background: #111827;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .kpi-label { font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; }
+  .kpi-val { font-size: 23px; font-weight: 700; color: #38bdf8; margin-top: 4px; }
+  .kpi-sub { font-size: 11.5px; color: #94a3b8; margin-top: 2px; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: #111827;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  th {
+    background: #1e293b;
+    color: #94a3b8;
+    font-size: 11.5px;
+    text-transform: uppercase;
+    text-align: left;
+    padding: 11px 14px;
+  }
+  td {
+    padding: 11px 14px;
+    border-top: 1px solid #1e293b;
+    font-size: 12.5px;
+    color: #e2e8f0;
+  }
+  .pass { color: #34d399; font-weight: 700; }
+  .fail { color: #f87171; font-weight: 700; }
+  code {
+    font-family: Consolas, monospace;
+    font-size: 11.5px;
+    color: #93c5fd;
+    background: #0f172a;
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .footer {
+    margin-top: 14px;
+    font-size: 11.5px;
+    color: #64748b;
+    display: flex;
+    justify-content: space-between;
+  }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="title">Chromium / Blink C++ Surface Consistency Diagnostic Suite</div>
+      <div class="sub">Verifies HTMLCanvasElement, BaseRenderingContext2D, OffscreenCanvas &amp; OfflineAudioContext spec invariants that trigger "Spoofed" flags</div>
+    </div>
+    <div id="overallBadge" class="badge">RUNNING INVARIANTS...</div>
+  </div>
+
+  <div class="kpi-row">
+    <div class="kpi">
+      <div class="kpi-label">Invariants Checked</div>
+      <div class="kpi-val" id="kpiTotal">8</div>
+      <div class="kpi-sub">Canvas2D, Skia Premul, Worker &amp; WebAudio</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Spec Consistency</div>
+      <div class="kpi-val" id="kpiPass" style="color:#34d399">...</div>
+      <div class="kpi-sub" id="kpiSubStatus">Evaluating readback parity</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Canvas Digest (AA Scene)</div>
+      <div class="kpi-val" id="kpiCanvasHash" style="font-size:15px; padding-top:6px">...</div>
+      <div class="kpi-sub">toDataURL == getImageData == Worker</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">AudioBuffer Digest</div>
+      <div class="kpi-val" id="kpiAudioHash" style="font-size:15px; padding-top:6px">...</div>
+      <div class="kpi-sub">44.1kHz Oscillator + Compressor</div>
+    </div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Invariant Test</th>
+        <th>Blink C++ Path Under Test</th>
+        <th>Status</th>
+        <th>Measured Evidence / Digest</th>
+        <th>Root Cause When Flagged "Spoofed"</th>
+      </tr>
+    </thead>
+    <tbody id="resultsBody"></tbody>
+  </table>
+
+  <div class="footer">
+    <span id="uaSpan"></span>
+    <span>Diagnostic Harness by Mojtaba Ghadimi (@mojtabits) • Target: Chromium Blink / Android ARM64 &amp; Desktop Baseline</span>
+  </div>
+
+<script>
+async function sha256Hex(uint8) {
+  const digest = await crypto.subtle.digest('SHA-256', uint8);
+  return Array.from(new Uint8Array(digest)).slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function drawReferenceScene(ctx) {
+  ctx.clearRect(0, 0, 260, 80);
+  const grad = ctx.createLinearGradient(0, 0, 240, 60);
+  grad.addColorStop(0, '#0ea5e9');
+  grad.addColorStop(1, '#6366f1');
+  ctx.fillStyle = grad;
+  ctx.fillRect(8, 8, 120, 44);
+  ctx.fillStyle = 'rgba(245, 158, 11, 0.78)';
+  ctx.beginPath();
+  ctx.arc(145, 36, 22, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.font = '16px Arial';
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillText('BlinkSkiaProbe_01!', 16, 38);
+}
+
+async function runDiagnostics() {
+  document.getElementById('uaSpan').textContent = 'Runtime: ' + navigator.userAgent.slice(0, 95);
+  const results = [];
+
+  // 1. Zero-Alpha Transparent Invariant
+  const cZero = document.createElement('canvas');
+  cZero.width = 64; cZero.height = 64;
+  const ctxZero = cZero.getContext('2d');
+  ctxZero.clearRect(0, 0, 64, 64);
+  const zeroData = ctxZero.getImageData(0, 0, 64, 64).data;
+  let nonZeroTransparent = 0;
+  for (let i = 0; i < zeroData.length; i++) { if (zeroData[i] !== 0) nonZeroTransparent++; }
+  results.push({
+    name: '1. Zero-Alpha Clear Invariant',
+    cpp: 'SkSurface (kPremul) -> getImageData',
+    pass: nonZeroTransparent === 0,
+    evidence: `nonZeroBytes=${nonZeroTransparent} / ${zeroData.length}`,
+    defect: 'Naive post-readback noise perturbs RGB where alpha==0 (impossible in Skia premul)'
+  });
+
+  // 2. Uniform Solid-Fill Pixel Invariant
+  const cSolid = document.createElement('canvas');
+  cSolid.width = 64; cSolid.height = 64;
+  const ctxSolid = cSolid.getContext('2d');
+  ctxSolid.fillStyle = 'rgb(34, 139, 230)';
+  ctxSolid.fillRect(0, 0, 64, 64);
+  const solidData = ctxSolid.getImageData(0, 0, 64, 64).data;
+  let solidDeviations = 0;
+  for (let i = 0; i < solidData.length; i += 4) {
+    if (solidData[i] !== 34 || solidData[i+1] !== 139 || solidData[i+2] !== 230 || solidData[i+3] !== 255) solidDeviations++;
+  }
+  results.push({
+    name: '2. Solid-Fill Exactness Invariant',
+    cpp: 'BaseRenderingContext2D::fillRect',
+    pass: solidDeviations === 0,
+    evidence: `deviantPixels=${solidDeviations} / 4096`,
+    defect: 'Global pixel noise modifies non-AA integer fillRect interior pixels'
+  });
+
+  // 3. getImageData() Read Idempotency
+  const cScene = document.createElement('canvas');
+  cScene.width = 260; cScene.height = 80;
+  const ctxScene = cScene.getContext('2d');
+  drawReferenceScene(ctxScene);
+  const read1 = ctxScene.getImageData(0, 0, 260, 80).data;
+  const read2 = ctxScene.getImageData(0, 0, 260, 80).data;
+  const h1 = await sha256Hex(read1);
+  const h2 = await sha256Hex(read2);
+  document.getElementById('kpiCanvasHash').textContent = '0x' + h1;
+  results.push({
+    name: '3. getImageData() Read Idempotency',
+    cpp: 'BaseRenderingContext2D::getImageDataInternal',
+    pass: h1 === h2,
+    evidence: `t1=${h1} == t2=${h2}`,
+    defect: 'Unseeded PRNG advances on every readback without draw mutation'
+  });
+
+  // 4. toDataURL('image/png') <-> getImageData() Round-Trip Parity
+  const dataUrl = cScene.toDataURL('image/png');
+  const img = new Image();
+  await new Promise(res => { img.onload = res; img.src = dataUrl; });
+  const cDec = document.createElement('canvas');
+  cDec.width = 260; cDec.height = 80;
+  const ctxDec = cDec.getContext('2d');
+  ctxDec.drawImage(img, 0, 0);
+  const decBytes = ctxDec.getImageData(0, 0, 260, 80).data;
+  let pngDiffs = 0;
+  for (let i = 0; i < read1.length; i++) { if (Math.abs(read1[i] - decBytes[i]) > 1) pngDiffs++; }
+  results.push({
+    name: '4. toDataURL <-> getImageData Parity',
+    cpp: 'HTMLCanvasElement::ToDataURLInternal',
+    pass: pngDiffs === 0,
+    evidence: `channelDiffs(>1LSB)=${pngDiffs}`,
+    defect: 'Hooking ToDataURLInternal without matching getImageDataInternal'
+  });
+
+  // 5. Main-Thread Canvas vs Worker OffscreenCanvas Parity
+  let workerHash = 'unsupported';
+  let workerPass = false;
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const off = new OffscreenCanvas(260, 80);
+    const offCtx = off.getContext('2d');
+    drawReferenceScene(offCtx);
+    const offBytes = offCtx.getImageData(0, 0, 260, 80).data;
+    workerHash = await sha256Hex(offBytes);
+    workerPass = (workerHash === h1);
+  }
+  results.push({
+    name: '5. Main-Thread vs OffscreenCanvas Parity',
+    cpp: 'OffscreenCanvasRenderingContext2D',
+    pass: workerPass,
+    evidence: `main=${h1} | offscreen=${workerHash}`,
+    defect: 'LocalDOMWindow-only check skips Worker / OffscreenCanvas context'
+  });
+
+  // 6, 7, 8. OfflineAudioContext Invariants
+  const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  // 6. Silent Zero-Gain Audio Invariant
+  const silentCtx = new OfflineCtx(1, 2048, 44100);
+  const silentOsc = silentCtx.createOscillator();
+  const zeroGain = silentCtx.createGain();
+  zeroGain.gain.value = 0.0;
+  silentOsc.connect(zeroGain);
+  zeroGain.connect(silentCtx.destination);
+  silentOsc.start(0);
+  const silentBuf = await silentCtx.startRendering();
+  const silentChan = silentBuf.getChannelData(0);
+  let nonZeroSamples = 0;
+  for (let i = 0; i < silentChan.length; i++) { if (silentChan[i] !== 0) nonZeroSamples++; }
+  results.push({
+    name: '6. WebAudio Zero-Gain Silence Invariant',
+    cpp: 'OfflineAudioDestinationHandler::NotifyComplete',
+    pass: nonZeroSamples === 0,
+    evidence: `nonZeroSilentSamples=${nonZeroSamples} / 2048`,
+    defect: 'Blind float32 jitter injected into silent/zero-energy audio frames'
+  });
+
+  // 7 & 8. Oscillator + DynamicsCompressor Idempotency & copyFromChannel Parity
+  const audioCtx = new OfflineCtx(1, 4096, 44100);
+  const osc = audioCtx.createOscillator();
+  osc.type = 'triangle';
+  osc.frequency.value = 10000;
+  const comp = audioCtx.createDynamicsCompressor();
+  comp.threshold.value = -50;
+  comp.knee.value = 40;
+  comp.ratio.value = 12;
+  comp.attack.value = 0;
+  comp.release.value = 0.25;
+  osc.connect(comp);
+  comp.connect(audioCtx.destination);
+  osc.start(0);
+  const rendered = await audioCtx.startRendering();
+
+  const chReadA = new Float32Array(rendered.getChannelData(0));
+  const chReadB = new Float32Array(rendered.getChannelData(0));
+  const copyBuf = new Float32Array(rendered.length);
+  rendered.copyFromChannel(copyBuf, 0, 0);
+
+  const ahA = await sha256Hex(new Uint8Array(chReadA.buffer));
+  const ahB = await sha256Hex(new Uint8Array(chReadB.buffer));
+  const ahCopy = await sha256Hex(new Uint8Array(copyBuf.buffer));
+  document.getElementById('kpiAudioHash').textContent = '0x' + ahA;
+
+  results.push({
+    name: '7. AudioBuffer.getChannelData Idempotency',
+    cpp: 'AudioBuffer::getChannelData (audio_buffer.cc)',
+    pass: ahA === ahB,
+    evidence: `read1=${ahA} == read2=${ahB}`,
+    defect: 'In-place float32 noise inside getChannelData() mutates live buffer per call'
+  });
+
+  results.push({
+    name: '8. getChannelData <-> copyFromChannel Parity',
+    cpp: 'AudioBuffer::copyFromChannel vs DOMFloat32Array',
+    pass: ahA === ahCopy,
+    evidence: `chan=${ahA} == copy=${ahCopy}`,
+    defect: 'Patching getChannelData() while leaving copyFromChannel / AnalyserNode raw'
+  });
+
+  const tbody = document.getElementById('resultsBody');
+  let passed = 0;
+  for (const r of results) {
+    if (r.pass) passed++;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><strong>${r.name}</strong></td>
+      <td><code>${r.cpp}</code></td>
+      <td class="${r.pass ? 'pass' : 'fail'}">${r.pass ? 'PASS (CONSISTENT)' : 'FAIL (SPOOF FLAG)'}</td>
+      <td><code>${r.evidence}</code></td>
+      <td style="color:#94a3b8">${r.defect}</td>
+    `;
+    tbody.appendChild(tr);
+  }
+
+  document.getElementById('kpiPass').textContent = `${passed} / ${results.length} PASS`;
+  const badge = document.getElementById('overallBadge');
+  badge.textContent = passed === results.length ? 'ALL 8 SPEC INVARIANTS VERIFIED' : 'INCONSISTENCY DETECTED';
+}
+
+window.addEventListener('DOMContentLoaded', runDiagnostics);
+</script>
+</body>
+</html>
